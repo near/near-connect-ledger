@@ -1080,6 +1080,7 @@ async function openNearApplication() {
         await new Promise(r => setTimeout(r, 1000));
     }
     const nearAppName = new TextEncoder().encode("NEAR");
+    const switchingUsb = _activeTransportMode === TRANSPORT_WEB_USB ? _usbDevice : null;
     try {
         await ledgerSend(APP_OPEN_CLA, APP_OPEN_INS, 0x00, 0x00, nearAppName);
     } catch (error) {
@@ -1088,8 +1089,36 @@ async function openNearApplication() {
         if (msg.includes("5501")) throw new Error("User declined to open the NEAR app");
         // Keep the earlier meaning of 0xB005 for the open-app request only.
         if (msg.includes("0xb005")) throw new Error("UNKNOWN_ERROR: approve opening the NEAR app");
-        throw error;
+        // The Ledger may drop USB to start the app before it answers; any
+        // answer it did send (locked, …) is the real outcome.
+        if (!switchingUsb || msg.startsWith("Ledger error") || isRetryRequest(error) || msg === "User cancelled") throw error;
     }
+    if (switchingUsb) await usbReopenAfterAppSwitch(switchingUsb);
+}
+
+const USB_APP_SWITCH_TIMEOUT_MS = 10_000;
+
+// Starting an app re-enumerates the Ledger on USB: the old handle is dead and
+// the device comes back as a new USBDevice once the app has booted.
+async function usbReopenAfterAppSwitch(oldDevice) {
+    // The old handle's own disconnect event must not end the wait below.
+    _usbDevice = null;
+    // Tracked so the waiting screen's Retry / Cancel can end it.
+    const device = await trackDeviceRequest(async () => {
+        const deadline = Date.now() + USB_APP_SWITCH_TIMEOUT_MS;
+        while (Date.now() < deadline) {
+            const devices = await navigator.usb.getDevices();
+            const found = devices.find(d => d.vendorId === LEDGER_VENDOR_ID && d !== oldDevice);
+            if (found) return found;
+            await new Promise(r => setTimeout(r, 200));
+        }
+        throw ledgerError(LEDGER_DISCONNECTED_MESSAGE, LEDGER_DISCONNECTED);
+    });
+    try { if (oldDevice.opened) await oldDevice.close(); } catch { }
+    await usbOpen(device);
+    _activeTransport = _usbDevice;
+    _activeTransportMode = TRANSPORT_WEB_USB;
+    if (await getRunningAppName() !== "NEAR") throw new Error("Please unlock your Ledger device and open the NEAR app.");
 }
 
 // ============================================================================
